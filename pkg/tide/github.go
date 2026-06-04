@@ -284,6 +284,15 @@ func (gi *GitHubProvider) mergePRs(sp subpool, prs []CodeReviewCommon, dontUpdat
 		})
 		if err != nil {
 			log.WithError(err).Debug("Merge failed.")
+			// If GitHub reports the PR is unmergeable, record the head SHA
+			// so isAllowedToMerge skips this PR on subsequent cycles until
+			// the user pushes a fix. Without this, a single PR blocked by
+			// a GitHub-side condition Tide cannot observe (unresolved
+			// conversations, "changes requested" reviews, repo rulesets,
+			// ...) would gum up the whole pool.
+			if errors.As(err, new(github.UnmergablePRError)) {
+				gi.mergeChecker.recordMergeFailure(sp.org, sp.repo, pr.Number, pr.HeadRefOID)
+			}
 			errs = append(errs, mergeErr{err: err, pr: pr.Number, userFacing: true})
 		} else {
 			log.Info("Merged.")
@@ -525,6 +534,24 @@ func floor(t time.Time) time.Time {
 	return t
 }
 
+// recentMergeFailureTTL is how long a PR is excluded from merge attempts
+// after GitHub rejects a merge with UnmergablePRError. The entry is also
+// invalidated as soon as the PR's head SHA changes (i.e. the user pushed
+// new commits), so this TTL is only a backstop for the case where the
+// blocker is resolved without producing a new head SHA (e.g. a reviewer
+// dismisses a "changes requested" review or an unresolved conversation
+// is marked resolved without a new commit).
+const recentMergeFailureTTL = time.Hour
+
+// recentMergeFailure records that a PR head SHA was rejected by GitHub
+// with UnmergablePRError. We skip the PR on subsequent sync cycles until
+// either the head SHA changes or the entry expires, to keep one stuck PR
+// from blocking the whole merge pool.
+type recentMergeFailure struct {
+	headSHA string
+	at      time.Time
+}
+
 // mergeChecker provides a function to check if a PR can be merged with
 // the requested method and does not have a merge conflict.
 // It caches results and should be cleared periodically with clearCache()
@@ -536,15 +563,30 @@ type mergeChecker struct {
 
 	sync.Mutex
 	cache map[config.OrgRepo]map[types.PullRequestMergeType]bool
+	// recentMergeFailures tracks PRs whose merge attempt was rejected by
+	// GitHub with UnmergablePRError, keyed by org/repo/number, so that
+	// isAllowedToMerge can skip them until the user resolves whatever
+	// GitHub-side condition is blocking the merge.
+	recentMergeFailures map[recentMergeFailureKey]recentMergeFailure
+	// now is used to allow tests to control time without sleeping.
+	now func() time.Time
+}
+
+type recentMergeFailureKey struct {
+	org    string
+	repo   string
+	number int
 }
 
 // newMergeChecker creates a mergeChecker for GitHub, and should be used only by
 // GitHubProvider.
 func newMergeChecker(cfg config.Getter, ghc githubClient) *mergeChecker {
 	m := &mergeChecker{
-		config: cfg,
-		ghc:    ghc,
-		cache:  map[config.OrgRepo]map[types.PullRequestMergeType]bool{},
+		config:              cfg,
+		ghc:                 ghc,
+		cache:               map[config.OrgRepo]map[types.PullRequestMergeType]bool{},
+		recentMergeFailures: map[recentMergeFailureKey]recentMergeFailure{},
+		now:                 time.Now,
 	}
 
 	go m.clearCache()
@@ -560,7 +602,58 @@ func (m *mergeChecker) clearCache() {
 		<-ticker.C
 		m.Lock()
 		m.cache = make(map[config.OrgRepo]map[types.PullRequestMergeType]bool)
+		m.pruneRecentMergeFailuresLocked()
 		m.Unlock()
+	}
+}
+
+// recordMergeFailure marks a PR as having been rejected by GitHub with
+// UnmergablePRError for the given head SHA. Subsequent sync cycles will
+// skip the PR while the head SHA matches and the entry is fresh.
+func (m *mergeChecker) recordMergeFailure(org, repo string, number int, headSHA string) {
+	if m == nil || headSHA == "" {
+		// A nil receiver is supported so test code that constructs a
+		// GitHubProvider without a mergeChecker still works. An empty
+		// head SHA cannot be invalidated by future SHA mismatches, so
+		// recording it would pin a stale block.
+		return
+	}
+	m.Lock()
+	defer m.Unlock()
+	m.recentMergeFailures[recentMergeFailureKey{org: org, repo: repo, number: number}] = recentMergeFailure{
+		headSHA: headSHA,
+		at:      m.now(),
+	}
+}
+
+// hasRecentMergeFailure reports whether a recent UnmergablePRError was
+// recorded for this PR at the given head SHA.
+func (m *mergeChecker) hasRecentMergeFailure(org, repo string, number int, headSHA string) bool {
+	if m == nil || headSHA == "" {
+		return false
+	}
+	m.Lock()
+	defer m.Unlock()
+	key := recentMergeFailureKey{org: org, repo: repo, number: number}
+	entry, ok := m.recentMergeFailures[key]
+	if !ok {
+		return false
+	}
+	if entry.headSHA != headSHA || m.now().Sub(entry.at) > recentMergeFailureTTL {
+		delete(m.recentMergeFailures, key)
+		return false
+	}
+	return true
+}
+
+// pruneRecentMergeFailuresLocked removes expired entries. The caller must
+// hold m's mutex.
+func (m *mergeChecker) pruneRecentMergeFailuresLocked() {
+	cutoff := m.now().Add(-recentMergeFailureTTL)
+	for k, v := range m.recentMergeFailures {
+		if v.at.Before(cutoff) {
+			delete(m.recentMergeFailures, k)
+		}
 	}
 }
 
@@ -638,6 +731,15 @@ func (m *mergeChecker) isAllowedToMerge(crc *CodeReviewCommon) (string, error) {
 		default:
 			return "", fmt.Errorf("unexpected github_merge_blocks_policy value %q", policy)
 		}
+	}
+	// If GitHub already rejected this exact commit with UnmergablePRError,
+	// skip the PR until a new commit is pushed (or the TTL expires) so a
+	// single stuck PR does not block the rest of the merge pool. This
+	// covers GitHub-side blockers Tide cannot otherwise observe, such as
+	// unresolved review conversations or "changes requested" reviews under
+	// the default "permit" merge-blocks policy.
+	if m.hasRecentMergeFailure(crc.Org, crc.Repo, crc.Number, crc.HeadRefOID) {
+		return "GitHub rejected a recent merge attempt for this commit; push a new commit after resolving any blocking conditions (e.g. requested changes or unresolved conversations) to retry.", nil
 	}
 	return "", nil
 }

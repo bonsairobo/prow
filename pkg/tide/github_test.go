@@ -21,6 +21,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -731,5 +732,211 @@ func TestDeleteReportIssueComment(t *testing.T) {
 				t.Errorf("expected issue comments: %+v, got issue comments: %+v", tc.expectedIssueComments, ghc.issueComments)
 			}
 		})
+	}
+}
+
+func newMergeCheckerForTest(t *testing.T, now func() time.Time) *mergeChecker {
+	t.Helper()
+	cfg := func() *config.Config { return &config.Config{} }
+	m := &mergeChecker{
+		config:              cfg,
+		ghc:                 &fgc{},
+		cache:               map[config.OrgRepo]map[types.PullRequestMergeType]bool{},
+		recentMergeFailures: map[recentMergeFailureKey]recentMergeFailure{},
+		now:                 now,
+	}
+	return m
+}
+
+func TestRecentMergeFailureCache(t *testing.T) {
+	const (
+		org     = "o"
+		repo    = "r"
+		number  = 7
+		shaOld  = "sha-old"
+		shaNew  = "sha-new"
+		untrack = "sha-untracked"
+	)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	currentNow := now
+	tick := func(d time.Duration) { currentNow = currentNow.Add(d) }
+
+	m := newMergeCheckerForTest(t, func() time.Time { return currentNow })
+
+	if m.hasRecentMergeFailure(org, repo, number, shaOld) {
+		t.Fatal("empty cache should not report a recent failure")
+	}
+
+	m.recordMergeFailure(org, repo, number, shaOld)
+	if !m.hasRecentMergeFailure(org, repo, number, shaOld) {
+		t.Error("expected recorded failure to be reported")
+	}
+	if m.hasRecentMergeFailure(org, repo, number, shaNew) {
+		t.Error("failure for a different head SHA must not match")
+	}
+	// Mismatched SHA should evict the stale entry.
+	if _, ok := m.recentMergeFailures[recentMergeFailureKey{org, repo, number}]; ok {
+		t.Error("expected entry to be evicted after SHA mismatch")
+	}
+
+	// An empty head SHA must not record anything (cache would never invalidate).
+	m.recordMergeFailure(org, repo, number+1, "")
+	if _, ok := m.recentMergeFailures[recentMergeFailureKey{org, repo, number + 1}]; ok {
+		t.Error("recordMergeFailure with empty SHA should be a no-op")
+	}
+
+	// TTL expiry: re-record then advance past the TTL.
+	m.recordMergeFailure(org, repo, number, shaOld)
+	tick(recentMergeFailureTTL + time.Second)
+	if m.hasRecentMergeFailure(org, repo, number, shaOld) {
+		t.Error("expected entry to be expired after TTL")
+	}
+	if _, ok := m.recentMergeFailures[recentMergeFailureKey{org, repo, number}]; ok {
+		t.Error("expired entry should be evicted from the cache")
+	}
+
+	// Pruning sweeps expired entries even when nothing queries them.
+	m.recordMergeFailure(org, repo, number, shaOld)
+	tick(recentMergeFailureTTL + time.Second)
+	m.Lock()
+	m.pruneRecentMergeFailuresLocked()
+	m.Unlock()
+	if _, ok := m.recentMergeFailures[recentMergeFailureKey{org, repo, number}]; ok {
+		t.Error("expected prune to drop expired entries")
+	}
+
+	// Unknown PRs must not match.
+	if m.hasRecentMergeFailure(org, repo, number+99, untrack) {
+		t.Error("unknown PR should not match")
+	}
+}
+
+func TestIsAllowedToMerge_RecentMergeFailureBlocks(t *testing.T) {
+	const (
+		org    = "o"
+		repo   = "r"
+		number = 1
+		sha    = "sha-1"
+	)
+	cfg := func() *config.Config {
+		return &config.Config{ProwConfig: config.ProwConfig{Tide: config.Tide{}}}
+	}
+	m := newMergeChecker(cfg, &fgc{})
+	// Seed the merge-method cache so isAllowedToMerge doesn't try to call
+	// GetRepo on the fake client.
+	m.cache[config.OrgRepo{Org: org, Repo: repo}] = map[types.PullRequestMergeType]bool{
+		types.MergeMerge: true,
+	}
+
+	pr := &PullRequest{
+		Number:       githubql.Int(number),
+		HeadRefOID:   githubql.String(sha),
+		CanBeRebased: true,
+		Repository: struct {
+			Name          githubql.String
+			NameWithOwner githubql.String
+			Owner         struct {
+				Login githubql.String
+			}
+		}{
+			Name: githubql.String(repo),
+			Owner: struct {
+				Login githubql.String
+			}{Login: githubql.String(org)},
+		},
+	}
+	crc := CodeReviewCommonFromPullRequest(pr)
+
+	reason, err := m.isAllowedToMerge(crc)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if reason != "" {
+		t.Fatalf("expected merge to be allowed before any failure, got: %q", reason)
+	}
+
+	m.recordMergeFailure(org, repo, number, sha)
+	reason, err = m.isAllowedToMerge(crc)
+	if err != nil {
+		t.Fatalf("unexpected error after recording failure: %v", err)
+	}
+	if reason == "" {
+		t.Fatal("expected isAllowedToMerge to return a skip reason after a recent failure")
+	}
+	if !strings.Contains(reason, "rejected a recent merge attempt") {
+		t.Errorf("expected reason to mention the recent merge failure, got: %q", reason)
+	}
+
+	// A new head SHA (user pushed a fix) must lift the block.
+	crc.HeadRefOID = "sha-2"
+	reason, err = m.isAllowedToMerge(crc)
+	if err != nil {
+		t.Fatalf("unexpected error after SHA change: %v", err)
+	}
+	if reason != "" {
+		t.Errorf("expected merge to be allowed after head SHA change, got: %q", reason)
+	}
+}
+
+func TestMergePRs_RecordsUnmergablePRError(t *testing.T) {
+	const (
+		org    = "o"
+		repo   = "r"
+		branch = "main"
+		number = 42
+		sha    = "sha-42"
+	)
+	cfg := func() *config.Config {
+		return &config.Config{ProwConfig: config.ProwConfig{Tide: config.Tide{}}}
+	}
+	fc := &fgc{
+		mergeErrs: map[int]error{number: github.UnmergablePRError("blocked by GitHub")},
+	}
+	mc := newMergeChecker(cfg, fc)
+	mc.cache[config.OrgRepo{Org: org, Repo: repo}] = map[types.PullRequestMergeType]bool{
+		types.MergeMerge: true,
+	}
+	provider := newGitHubProvider(logrus.WithField("test", t.Name()), fc, nil, cfg, mc, false)
+
+	pr := &PullRequest{
+		Number:       githubql.Int(number),
+		HeadRefOID:   githubql.String(sha),
+		CanBeRebased: true,
+		Repository: struct {
+			Name          githubql.String
+			NameWithOwner githubql.String
+			Owner         struct {
+				Login githubql.String
+			}
+		}{
+			Name: githubql.String(repo),
+			Owner: struct {
+				Login githubql.String
+			}{Login: githubql.String(org)},
+		},
+	}
+	crc := CodeReviewCommonFromPullRequest(pr)
+	sp := subpool{
+		org:    org,
+		repo:   repo,
+		branch: branch,
+		log:    logrus.WithField("test", t.Name()),
+	}
+
+	_, err := provider.mergePRs(sp, []CodeReviewCommon{*crc}, &threadSafePRSet{})
+	if err == nil {
+		t.Fatal("expected merge to fail with UnmergablePRError")
+	}
+	if !mc.hasRecentMergeFailure(org, repo, number, sha) {
+		t.Error("expected mergePRs to record the UnmergablePRError for the PR's head SHA")
+	}
+
+	// Subsequent cycles should now skip the PR via isAllowedToMerge.
+	reason, err := provider.isAllowedToMerge(crc)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if reason == "" {
+		t.Error("expected isAllowedToMerge to skip the PR after the recorded failure")
 	}
 }
