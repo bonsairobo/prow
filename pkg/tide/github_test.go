@@ -940,3 +940,132 @@ func TestMergePRs_RecordsUnmergablePRError(t *testing.T) {
 		t.Error("expected isAllowedToMerge to skip the PR after the recorded failure")
 	}
 }
+
+// TestBlockedPRDoesNotStallQueue_Regression400 reproduces the scenario from
+// kubernetes-sigs/prow#400: a PR sits in the merge pool but GitHub rejects
+// the merge with UnmergablePRError (e.g. unresolved review conversations or
+// a "changes requested" review under the default "permit" merge-blocks
+// policy). Before this fix, Tide repeatedly re-picks the same blocked PR
+// every sync cycle and never advances to other mergeable PRs in the pool.
+//
+// This test drives two sync cycles using the production filterPR +
+// pickHighestPriorityPR + mergePRs path and asserts that:
+//
+//  1. Cycle 1 picks the blocked PR (it has the highest priority because it
+//     has the lowest number) and the merge fails with UnmergablePRError.
+//  2. Cycle 2 skips the blocked PR via isAllowedToMerge and successfully
+//     merges the other PR in the pool.
+//
+// Without the recentMergeFailures cache, cycle 2 would re-pick the blocked
+// PR and the mergeable PR would never merge.
+func TestBlockedPRDoesNotStallQueue_Regression400(t *testing.T) {
+	const (
+		org             = "o"
+		repo            = "r"
+		branch          = "main"
+		blockedNumber   = 1
+		blockedSHA      = "blocked-sha"
+		mergeableNumber = 2
+		mergeableSHA    = "mergeable-sha"
+	)
+
+	cfg := func() *config.Config {
+		return &config.Config{ProwConfig: config.ProwConfig{Tide: config.Tide{}}}
+	}
+	fc := &fgc{
+		mergeErrs: map[int]error{
+			blockedNumber: github.UnmergablePRError("blocked by github"),
+		},
+	}
+	mc := newMergeChecker(cfg, fc)
+	mc.cache[config.OrgRepo{Org: org, Repo: repo}] = map[types.PullRequestMergeType]bool{
+		types.MergeMerge: true,
+	}
+	provider := newGitHubProvider(logrus.WithField("test", t.Name()), fc, nil, cfg, mc, false)
+
+	makePR := func(n int, sha string) PullRequest {
+		pr := PullRequest{
+			Number:       githubql.Int(n),
+			HeadRefOID:   githubql.String(sha),
+			CanBeRebased: true,
+		}
+		pr.Repository.Name = githubql.String(repo)
+		pr.Repository.Owner.Login = githubql.String(org)
+		// Attach a commit with matching OID and no contexts so headContexts
+		// returns an empty slice rather than going to the GitHub API.
+		pr.Commits.Nodes = []struct{ Commit Commit }{
+			{Commit: Commit{OID: githubql.String(sha)}},
+		}
+		return pr
+	}
+	blocked := makePR(blockedNumber, blockedSHA)
+	mergeable := makePR(mergeableNumber, mergeableSHA)
+	blockedCRC := *CodeReviewCommonFromPullRequest(&blocked)
+	mergeableCRC := *CodeReviewCommonFromPullRequest(&mergeable)
+
+	// alwaysPassing emulates "all required tests have passed" so that
+	// pickHighestPriorityPR does not exclude PRs over context state.
+	alwaysPassing := func(*logrus.Entry, *CodeReviewCommon, contextChecker) bool { return true }
+
+	runCycle := func(t *testing.T, cycle int) (gotTarget int, gotMergeErr error) {
+		t.Helper()
+		sp := &subpool{
+			org:    org,
+			repo:   repo,
+			branch: branch,
+			log:    logrus.WithField("cycle", cycle),
+			prs:    []CodeReviewCommon{blockedCRC, mergeableCRC},
+			cc: map[int]contextChecker{
+				blockedNumber:   &config.TideContextPolicy{},
+				mergeableNumber: &config.TideContextPolicy{},
+			},
+		}
+		// Run the production filtering used by the real sync loop.
+		var kept []CodeReviewCommon
+		for _, pr := range sp.prs {
+			pr := pr
+			if !filterPR(provider, provider.isAllowedToMerge, sp, &pr) {
+				kept = append(kept, pr)
+			}
+		}
+		sp.prs = kept
+		if len(sp.prs) == 0 {
+			return -1, nil
+		}
+		ok, picked := pickHighestPriorityPR(sp.log, sp.prs, sp.cc, alwaysPassing, nil)
+		if !ok {
+			return -1, nil
+		}
+		_, err := provider.mergePRs(*sp, []CodeReviewCommon{picked}, &threadSafePRSet{})
+		return picked.Number, err
+	}
+
+	// Cycle 1: blocked PR has the lowest number → highest priority → gets
+	// picked and merge fails with UnmergablePRError. This is the original
+	// bug scenario.
+	target1, err1 := runCycle(t, 1)
+	if target1 != blockedNumber {
+		t.Fatalf("cycle 1: expected blocked PR #%d to be picked, got #%d", blockedNumber, target1)
+	}
+	if err1 == nil {
+		t.Fatal("cycle 1: expected merge of blocked PR to fail with UnmergablePRError")
+	}
+	if fc.merged != 0 {
+		t.Fatalf("cycle 1: expected 0 successful merges, got %d", fc.merged)
+	}
+
+	// Cycle 2: with the fix, filterPR drops the blocked PR via
+	// isAllowedToMerge and the queue advances to the mergeable PR. Without
+	// the fix, filterPR would keep the blocked PR and pickHighestPriorityPR
+	// would re-pick it, so the queue would stall.
+	target2, err2 := runCycle(t, 2)
+	if target2 != mergeableNumber {
+		t.Fatalf("cycle 2: queue did not advance past the blocked PR; expected #%d to be picked, got #%d", mergeableNumber, target2)
+	}
+	if err2 != nil {
+		t.Errorf("cycle 2: expected mergeable PR to merge cleanly, got error: %v", err2)
+	}
+	if fc.merged != 1 {
+		t.Errorf("cycle 2: expected exactly 1 successful merge by end of cycle 2, got %d", fc.merged)
+	}
+}
